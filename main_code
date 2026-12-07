@@ -1,0 +1,364 @@
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+/* ============================================================================
+ * КАРТА ПИНОВ ARDUINO UNO R3:
+ *
+ * A0  (D14) - Аналоговая клавиатура KB 45037 / Keyes AD Key (резистивный делитель)
+ * A4  (SDA) - Дисплей LCD 1602 I2C: линия данных SDA
+ * A5  (SCL) - Дисплей LCD 1602 I2C: линия тактирования SCL
+ * D2        - Цифровой датчик Холла карусели (активный LOW, INPUT_PULLUP)
+ * D3        - Управление реле двигателя карусели (1 пин)
+ * D5        - Управление реле капучинатора в отдельной ёмкости (1 пин)
+ * D6        - Линия данных датчика температуры DS18B20 (резистор 4.7 кОм к 5V)
+ * D7        - Управление реле / SSR нагревателя 220 В
+ * D8        - Управление реле насоса розлива (1 пин)
+ * ============================================================================ */
+
+// --- Настройка пинов ---
+const int THERMOMETER_PIN = 6;  // D6: Датчик температуры DS18B20
+const int RELAY_PIN       = 7;  // D7: Реле / SSR нагревателя
+const int HALL_PIN        = 2;  // D2: Датчик Холла карусели
+const int MOTOR_PIN       = 3;  // D3: Реле двигателя карусели
+const int FROTHER_PIN     = 5;  // D5: Реле капучинатора (отдельная ёмкость)
+const int PUMP_PIN        = 8;  // D8: Реле насоса розлива
+const int BUTTON_PIN      = A0; // A0: Пятикнопочная клавиатура через резистор
+
+// --- Активные уровни управления реле (сверьте с вашими модулями!) ---
+// Для большинства модулей с обычными реле активный уровень LOW, для SSR — HIGH.
+const uint8_t HEATER_ACTIVE_STATE  = HIGH;
+const uint8_t MOTOR_ACTIVE_STATE   = LOW;
+const uint8_t PUMP_ACTIVE_STATE    = LOW;
+const uint8_t FROTHER_ACTIVE_STATE = LOW;
+
+// Setup LCD (адрес 0x27, размер 16x2)
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// Интервалы и параметры техпроцесса
+const unsigned long intervalTemp    = 1000UL;
+const unsigned long intervalLog     = 1000UL;
+float tempMin                       = 42.5f;
+float tempMax                       = 43.5f;
+const unsigned long FROTHER_TIME_MS = 6000UL; // Время работы капучинатора в начале, мс
+const unsigned long FILL_TIME_MS    = 8000UL; // Время налива одной банки, мс
+const unsigned long DRIP_DELAY_MS   = 500UL;  // Пауза на скапывание, мс
+const unsigned long STABILIZE_MS    = 400UL;  // Пауза после остановки карусели, мс
+const unsigned long LEAVE_MAGNET_MS = 1000UL;  // Время схода с магнита к следующей банке, мс
+const int TOTAL_JARS                = 6;      // Всего банок в карусели
+
+// Внутренние переменные
+unsigned long previousMillisTemp = 0;
+unsigned long previousMillisLog  = 0;
+float tempAtual = 0.0f;
+int stat = 0;            // 0 = нагрев выкл / 1 = нагрев вкл
+bool pumpActive = false;
+bool motorActive = false;
+bool frotherActive = false;
+
+// Конфигурация термометра
+OneWire oneWire(THERMOMETER_PIN);
+DallasTemperature sensors(&oneWire);
+
+// Состояния автомата: сначала капучинатор, затем 6 банок на карусели
+enum MachineState {
+  WAIT_START,
+  FROTHER_STAGE,   // Этап 0: капучинатор в отдельной ёмкости до старта карусели
+  ROTATE_TO_HALL,  // Поиск позиции очередной банки по датчику Холла
+  STABILIZE,       // Короткая пауза перед включением насоса
+  FILLING,         // Наполнение текущей банки
+  WAIT_DRIP,       // Пауза на скапывание
+  LEAVE_MAGNET,    // Сход с текущего магнита перед поиском следующего
+  FINISHED         // Все 6 банок наполнены
+};
+
+MachineState fillingState = WAIT_START;
+int jarCount = 0;
+unsigned long stageTimer = 0;
+
+void setHeaterRelay(bool enable) {
+  stat = enable ? 1 : 0;
+  digitalWrite(RELAY_PIN, enable ? HEATER_ACTIVE_STATE : !HEATER_ACTIVE_STATE);
+}
+
+void setMotorRelay(bool enable) {
+  if (motorActive == enable) return;
+  motorActive = enable;
+  digitalWrite(MOTOR_PIN, enable ? MOTOR_ACTIVE_STATE : !MOTOR_ACTIVE_STATE);
+  Serial.print(F("[ВЫХОД] Мотор карусели (D3): "));
+  Serial.println(motorActive ? F("ВКЛ") : F("ВЫКЛ"));
+}
+
+void setPumpRelay(bool enable) {
+  if (pumpActive == enable) return;
+  pumpActive = enable;
+  digitalWrite(PUMP_PIN, enable ? PUMP_ACTIVE_STATE : !PUMP_ACTIVE_STATE);
+  Serial.print(F("[ВЫХОД] Насос розлива (D8): "));
+  Serial.println(pumpActive ? F("ВКЛ") : F("ВЫКЛ"));
+}
+
+void setFrotherRelay(bool enable) {
+  if (frotherActive == enable) return;
+  frotherActive = enable;
+  digitalWrite(FROTHER_PIN, enable ? FROTHER_ACTIVE_STATE : !FROTHER_ACTIVE_STATE);
+  Serial.print(F("[ВЫХОД] Капучинатор (D5): "));
+  Serial.println(frotherActive ? F("ВКЛ") : F("ВЫКЛ"));
+}
+
+void printActiveOutputsToSerial() {
+  Serial.print(F("[ВЫХОДЫ] "));
+  bool anyOn = false;
+
+  if (stat == 1) {
+    Serial.print(F("НАГРЕВ(D7) "));
+    anyOn = true;
+  }
+  if (frotherActive) {
+    Serial.print(F("КАПУЧИНАТОР(D5) "));
+    anyOn = true;
+  }
+  if (motorActive) {
+    Serial.print(F("МОТОР_КАРУСЕЛИ(D3) "));
+    anyOn = true;
+  }
+  if (pumpActive) {
+    Serial.print(F("НАСОС(D8) "));
+    anyOn = true;
+  }
+
+  if (!anyOn) {
+    Serial.print(F("все выключены"));
+  }
+
+  Serial.print(F(" | Этап="));
+  Serial.print((int)fillingState);
+  Serial.print(F(" | Банка="));
+  Serial.print(jarCount);
+  Serial.print(F("/"));
+  Serial.print(TOTAL_JARS);
+  Serial.print(F(" | Холл(D2)="));
+  Serial.print(digitalRead(HALL_PIN) == LOW ? F("МАГНИТ") : F("НЕТ"));
+  Serial.print(F(" | T="));
+  Serial.print(tempAtual, 1);
+  Serial.println(F(" C"));
+}
+
+void setup() {
+  pinMode(RELAY_PIN, OUTPUT);
+  pinMode(PUMP_PIN, OUTPUT);
+  pinMode(MOTOR_PIN, OUTPUT);
+  pinMode(FROTHER_PIN, OUTPUT);
+  pinMode(HALL_PIN, INPUT_PULLUP);
+
+  // Безопасно выключаем все исполнительные механизмы при включении
+  setHeaterRelay(false);
+  setPumpRelay(false);
+  setMotorRelay(false);
+  setFrotherRelay(false);
+
+  // Инициализация LCD 1602 I2C
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print(" Yogurtator 6x  ");
+  lcd.setCursor(0, 1);
+  lcd.print("Initializing... ");
+
+  Serial.begin(9600);
+  sensors.begin();
+
+  delay(2000);
+  lcd.clear();
+  Serial.println(F("Система готова (6 банок + капучинатор на старте)."));
+}
+
+void loop() {
+  unsigned long currentMillis = millis();
+
+  // --- Обработка кнопок (через аналоговый вход A0) ---
+  int btnValue = analogRead(BUTTON_PIN);
+  if (btnValue < 850) {
+    Serial.print(F("[КЛАВИША] A0="));
+    Serial.print(btnValue);
+    Serial.print(F(" -> "));
+
+    if (btnValue < 100) {
+      tempMin += 0.5f;
+      tempMax += 0.5f;
+      Serial.print(F("UP (уставка T: "));
+      Serial.print(tempMin, 1);
+      Serial.print(F(".."));
+      Serial.print(tempMax, 1);
+      Serial.println(F(" C)"));
+    } else if (btnValue < 300) {
+      tempMin -= 0.5f;
+      tempMax -= 0.5f;
+      Serial.print(F("DOWN (уставка T: "));
+      Serial.print(tempMin, 1);
+      Serial.print(F(".."));
+      Serial.print(tempMax, 1);
+      Serial.println(F(" C)"));
+    } else {
+      Serial.println(F("СТАРТ ЦИКЛА (капучинатор -> 6 банок)"));
+      if (fillingState == WAIT_START || fillingState == FINISHED) {
+        jarCount = 0;
+        setMotorRelay(false);
+        setPumpRelay(false);
+        stageTimer = currentMillis;
+        setFrotherRelay(true);
+        fillingState = FROTHER_STAGE;
+      }
+    }
+    delay(300); // Антидребезг
+  }
+
+  // --- Проверка температуры и терморегулятор (каждую 1 секунду) ---
+  if (currentMillis - previousMillisTemp >= intervalTemp) {
+    previousMillisTemp = currentMillis;
+
+    sensors.requestTemperatures();
+    tempAtual = sensors.getTempCByIndex(0);
+
+    if (tempAtual != -127.0f && tempAtual != 0.0f) {
+      if (tempAtual < tempMin) {
+        setHeaterRelay(true);
+      } else if (tempAtual > tempMax) {
+        setHeaterRelay(false);
+      }
+    }
+
+    // В режиме ожидания или по завершении показываем температуру и статус нагрева
+    if (fillingState == WAIT_START || fillingState == FINISHED) {
+      lcd.setCursor(0, 0);
+      lcd.print("T:");
+      lcd.print(tempAtual, 1);
+      lcd.print("C Set:");
+      lcd.print(tempMin, 1);
+      lcd.print("C");
+
+      lcd.setCursor(0, 1);
+      lcd.print("Heat: ");
+      lcd.print(stat == 0 ? "OFF     " : "ON      ");
+    }
+  }
+
+  // --- Автомат работы: 1) Капучинатор, 2) Карусель и розлив по 6 банкам ---
+  switch (fillingState) {
+    case WAIT_START:
+      setFrotherRelay(false);
+      setMotorRelay(false);
+      setPumpRelay(false);
+      break;
+
+    case FROTHER_STAGE:
+      // Карусель стоит, насос выключен — работает только капучинатор в отдельной ёмкости
+      setMotorRelay(false);
+      setPumpRelay(false);
+      setFrotherRelay(true);
+
+      lcd.setCursor(0, 0);
+      lcd.print("Frother active  ");
+      lcd.setCursor(0, 1);
+      lcd.print("Separate cup... ");
+
+      if (currentMillis - stageTimer >= FROTHER_TIME_MS) {
+        setFrotherRelay(false);
+        setMotorRelay(true);
+        fillingState = ROTATE_TO_HALL;
+        Serial.println(F("[ЦИКЛ] Капучинатор завершил работу. Поиск банки 1/6..."));
+      }
+      break;
+
+    case ROTATE_TO_HALL:
+      setFrotherRelay(false);
+      setPumpRelay(false);
+      setMotorRelay(true);
+
+      lcd.setCursor(0, 0);
+      lcd.print("Jar ");
+      lcd.print(jarCount + 1);
+      lcd.print("/");
+      lcd.print(TOTAL_JARS);
+      lcd.print("        ");
+      lcd.setCursor(0, 1);
+      lcd.print("Rotating...     ");
+
+      if (digitalRead(HALL_PIN) == LOW) {
+        setMotorRelay(false);
+        stageTimer = currentMillis;
+        fillingState = STABILIZE;
+      }
+      break;
+
+    case STABILIZE:
+      setFrotherRelay(false);
+      setMotorRelay(false);
+      lcd.setCursor(0, 1);
+      lcd.print("Stabilizing...  ");
+      if (currentMillis - stageTimer >= STABILIZE_MS) {
+        setPumpRelay(true);
+        stageTimer = currentMillis;
+        fillingState = FILLING;
+      }
+      break;
+
+    case FILLING:
+      setFrotherRelay(false);
+      setMotorRelay(false);
+      setPumpRelay(true);
+      lcd.setCursor(0, 1);
+      lcd.print("Filling milk... ");
+      if (currentMillis - stageTimer >= FILL_TIME_MS) {
+        setPumpRelay(false);
+        stageTimer = currentMillis;
+        fillingState = WAIT_DRIP;
+      }
+      break;
+
+    case WAIT_DRIP:
+      setFrotherRelay(false);
+      setMotorRelay(false);
+      setPumpRelay(false);
+      lcd.setCursor(0, 1);
+      lcd.print("Drip waiting... ");
+      if (currentMillis - stageTimer >= DRIP_DELAY_MS) {
+        jarCount++;
+        if (jarCount < TOTAL_JARS) {
+          stageTimer = currentMillis;
+          setMotorRelay(true);
+          fillingState = LEAVE_MAGNET;
+        } else {
+          fillingState = FINISHED;
+        }
+      }
+      break;
+
+    case LEAVE_MAGNET:
+      setFrotherRelay(false);
+      setPumpRelay(false);
+      setMotorRelay(true);
+      lcd.setCursor(0, 1);
+      lcd.print("Next jar...     ");
+      if (currentMillis - stageTimer >= LEAVE_MAGNET_MS) {
+        fillingState = ROTATE_TO_HALL;
+      }
+      break;
+
+    case FINISHED:
+      setFrotherRelay(false);
+      setMotorRelay(false);
+      setPumpRelay(false);
+      lcd.setCursor(0, 0);
+      lcd.print("6 Jars Done!    ");
+      lcd.setCursor(0, 1);
+      lcd.print("Ready           ");
+      break;
+  }
+
+  // --- Периодический вывод состояния выходов и процесса в Serial ---
+  if (currentMillis - previousMillisLog >= intervalLog) {
+    previousMillisLog = currentMillis;
+    printActiveOutputsToSerial();
+  }
+}
